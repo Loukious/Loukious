@@ -14,7 +14,92 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: lowlighter/metrics@latest
+      # Use the same upstream action/image as the last successful run,
+      # with a local compatibility patch for the GitHub Events API.
+      - name: Prepare patched Metrics action
+        shell: bash
+        run: |
+          git init -q .metrics-action
+          git -C .metrics-action fetch --depth 1 https://github.com/lowlighter/metrics.git 65836723097537a54cd8eb90f61839426b4266b6
+          git -C .metrics-action checkout -q --detach FETCH_HEAD
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path('.metrics-action')
+          p = root / 'source/plugins/habits/index.mjs'
+          s = p.read_text()
+          start = s.index('    //Retrieve edited files and filter edited lines')
+          end = s.index('    //Commit day', start)
+          replacement = r'''    // GitHub removed commit summaries from the Events API. Resolve push ranges
+              // through the commits API, while bounding the sample and concurrent requests.
+              const settleBatches = async (items, fn) => {
+                const results = []
+                for (let i = 0; i < items.length; i += 8)
+                  results.push(...await Promise.allSettled(items.slice(i, i + 8).map(fn)))
+                return results.filter(result => result.status === "fulfilled").map(result => result.value)
+              }
+              const validSha = sha => typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha) && !/^0+$/.test(sha)
+              const candidates = await settleBatches(commits, async ({repo: {name}, payload = {}}) => {
+                const [owner, repo] = name.split("/")
+                if (!owner || !repo || !payload)
+                  return []
+                const {before, head} = payload
+                const legacy = Array.isArray(payload.commits) ? payload.commits.filter(commit => validSha(commit?.sha)) : []
+                if (legacy.length)
+                  return legacy.map(({sha}) => ({owner, repo, sha})).reverse()
+                if (!validSha(head))
+                  return []
+                let shas = [head]
+                if (validSha(before) && before !== head) {
+                  try {
+                    const {data: range} = await rest.repos.compareCommits({owner, repo, base: before, head, per_page: 100, page: 1})
+                    shas.push(...(range.commits ?? []).map(commit => commit.sha).reverse())
+                  }
+                  catch {
+                    // Deleted/inaccessible history or a force push: sample the known head.
+                  }
+                }
+                return shas.filter(validSha).map(sha => ({owner, repo, sha}))
+              })
+              const unique = new Map()
+              for (const commit of candidates.flat()) {
+                const key = [commit.owner, commit.repo, commit.sha].join("/")
+                if (!unique.has(key))
+                  unique.set(key, commit)
+              }
+              const sample = [...unique.values()].slice(0, Math.min(from, 200))
+              const matchesAuthor = commit => {
+                const author = commit.commit?.author
+                return data.shared["commits.authoring"].some(authoring =>
+                  [commit.author?.login, author?.email, author?.name].some(value => value?.toLocaleLowerCase().includes(authoring)))
+              }
+              const files = await settleBatches(sample, async params => {
+                const {data: commit} = await rest.repos.getCommit({owner: params.owner, repo: params.repo, ref: params.sha})
+                return matchesAuthor(commit) && Array.isArray(commit.files) ? commit.files : []
+              })
+              const patches = files.flat()
+                .filter(file => typeof file.patch === "string")
+                .map(file => ({
+                  name: imports.paths.basename(file.filename),
+                  patch: file.patch.split("\n").filter(line => line.startsWith("+")).map(line => line.substring(1)).join("\n"),
+                }))
+                .filter(({patch}) => patch.length > 0)
+              console.debug("metrics/habits: sampled " + sample.length + " commits, loaded " + patches.length + " changed files")
+          
+          '''
+          p.write_text(s[:start] + replacement + s[end:])
+          a = root / 'action.yml'
+          s = a.read_text()
+          start = s.index('        # Image name\n')
+          end = s.index('        echo "Image name: $METRICS_IMAGE"', start)
+          image = 'ghcr.io/lowlighter/metrics@sha256:b8013996b12be3ea049fad2e18db6b31083575a197e43ed63a690a094b9164fb'
+          s = s[:start] + '        METRICS_IMAGE=' + image + '\n        docker pull "$METRICS_IMAGE"\n' + s[end:]
+          old = 'docker run --init --rm --volume $GITHUB_EVENT_PATH:$GITHUB_EVENT_PATH'
+          new = 'docker run --init --rm --volume "$METRICS_ACTION_PATH/source/plugins/habits/index.mjs:/metrics/source/plugins/habits/index.mjs:ro" --volume $GITHUB_EVENT_PATH:$GITHUB_EVENT_PATH'
+          assert s.count(old) == 1
+          a.write_text(s.replace(old, new))
+          PY
+          node --check .metrics-action/source/plugins/habits/index.mjs
+      - uses: ./.metrics-action
         with:
           token: ${{ secrets.METRICS_TOKEN }}
           user: ${{ github.repository_owner }}
